@@ -25,9 +25,11 @@ from backup_common import (
     BACKUP_NAMES,
     SOURCES,
     backup_table_name,
+    bq_type_for_pg,
     complete_backup_ids,
     decode_columns,
     encode_columns,
+    expected_pg_type,
     new_backup_id,
     parse_backup_table,
     short_error,
@@ -59,6 +61,7 @@ class FakeClient:
     def __init__(self, fail_on=None, report_rows_as=None):
         self.tables = {}  # full table id -> row count
         self.loaded_columns = {}  # full table id -> column names the load received
+        self.job_configs = {}  # full table id -> the LoadJobConfig the load received
         self.deleted = []
         self.fail_on = fail_on  # substring of a table id whose load should raise
         self.report_rows_as = report_rows_as  # makes the load job report a wrong count
@@ -77,6 +80,7 @@ class FakeClient:
         if self.fail_on and self.fail_on in table_id:
             raise RuntimeError("simulated load failure")
         self.loaded_columns[table_id] = list(df.columns)
+        self.job_configs[table_id] = job_config
         self.tables[table_id] = len(df)
         return FakeJob(self.report_rows_as if self.report_rows_as is not None else len(df))
 
@@ -93,10 +97,19 @@ def frames(orders=3, totalamount=3, runs=2):
     }
 
 
+def default_types(data):
+    """Postgres types for the test frames: integer columns -> bigint, everything else -> text."""
+    return {
+        name: {col: ("bigint" if str(df[col].dtype).lower().startswith("int") else "text") for col in df.columns}
+        for name, df in data.items()
+    }
+
+
 def run(client, data, **kwargs):
     kwargs.setdefault("keep", 30)
     kwargs.setdefault("allow_shrink", False)
-    return bk.run_backup(data, client, PROJECT, DATASET, **kwargs)
+    types = kwargs.pop("types", None) or default_types(data)
+    return bk.run_backup(data, client, PROJECT, DATASET, types, **kwargs)
 
 
 def at(day, hour=3):
@@ -242,9 +255,10 @@ def test_reading_a_backup_restores_the_original_column_names():
     schema = [FakeField("OrderID", "INTEGER"), FakeField("OrderDate", "STRING"), FakeField("orderdate__dup1", "STRING")]
     client = FakeReadClient(schema, [(1, "a", "a")])
 
-    frames_read = rs._read_backup(client, DATASET_ID, "20261211_031700")
+    frames_read, types_read = rs._read_backup(client, DATASET_ID, "20261211_031700")
 
     assert list(frames_read["snapshots_orders"].columns) == ["OrderID", "OrderDate", "orderdate"]
+    assert types_read["snapshots_orders"] == {"OrderID": "INTEGER", "OrderDate": "STRING", "orderdate": "STRING"}
 
 
 def test_restore_keeps_dates_as_dates_integers_as_exact_integers_and_timestamps_with_timezone():
@@ -268,6 +282,182 @@ def test_restore_keeps_dates_as_dates_integers_as_exact_integers_and_timestamps_
 def test_restore_handles_a_table_with_no_rows():
     df = rs._rows_to_frame(FakeRows([FakeField("n", "INT64"), FakeField("s", "STRING")], []))
     assert list(df.columns) == ["n", "s"] and len(df) == 0
+
+
+# --- column types are never guessed ------------------------------------------
+
+@pytest.mark.parametrize("pg_type, bq_type", [
+    ("bigint", "INTEGER"), ("integer", "INTEGER"), ("smallint", "INTEGER"),
+    ("double precision", "FLOAT"), ("real", "FLOAT"), ("numeric", "FLOAT"),
+    ("boolean", "BOOLEAN"), ("date", "DATE"),
+    ("timestamp without time zone", "DATETIME"), ("timestamp with time zone", "TIMESTAMP"),
+    ("text", "STRING"), ("character varying", "STRING"), ("uuid", "STRING"),
+])
+def test_postgres_types_map_to_the_right_bigquery_types(pg_type, bq_type):
+    assert bq_type_for_pg(pg_type) == bq_type
+
+
+def test_a_postgres_type_the_tool_does_not_know_is_rejected_not_guessed():
+    with pytest.raises(ValueError, match="jsonb"):
+        bq_type_for_pg("jsonb")
+    with pytest.raises(ValueError, match="GEOGRAPHY"):
+        expected_pg_type("GEOGRAPHY")
+
+
+@pytest.mark.parametrize("bq_type, pg_type", [
+    ("INTEGER", "bigint"), ("INT64", "bigint"), ("FLOAT", "double precision"), ("BOOLEAN", "boolean"),
+    ("DATE", "date"), ("DATETIME", "timestamp without time zone"),
+    ("TIMESTAMP", "timestamp with time zone"), ("STRING", "text"),
+])
+def test_bigquery_types_map_to_the_postgres_types_the_restore_creates(bq_type, pg_type):
+    assert expected_pg_type(bq_type) == pg_type
+
+
+def snapshot_frame_with_an_all_null_column():
+    # dbt_valid_to is NULL in every row until a status has changed once.
+    return pd.DataFrame({
+        "OrderID": pd.array([1, 2], dtype="Int64"),
+        "OrderDate": ["2026-01-01", "2026-01-02"],
+        "orderdate": ["2026-01-01", "2026-01-02"],
+        "dbt_valid_from": pd.to_datetime(["2026-01-01", "2026-01-02"]),
+        "dbt_valid_to": [None, None],
+    })
+
+
+SNAPSHOT_PG_TYPES = {
+    "OrderID": "bigint", "OrderDate": "text", "orderdate": "date",
+    "dbt_valid_from": "timestamp without time zone", "dbt_valid_to": "timestamp without time zone",
+}
+
+
+def test_backup_sends_bigquery_an_explicit_schema_including_all_null_and_renamed_columns():
+    data = frames()
+    data["snapshots_orders"] = snapshot_frame_with_an_all_null_column()
+    types = default_types(data)
+    types["snapshots_orders"] = SNAPSHOT_PG_TYPES
+    client = FakeClient()
+
+    run(client, data, types=types, now=at(11))
+
+    schema = client.job_configs[f"{DATASET_ID}.snapshots_orders_20261211_031700"].schema
+    assert [(f.name, f.field_type) for f in schema] == [
+        ("OrderID", "INTEGER"),
+        ("OrderDate", "STRING"),
+        ("orderdate__dup1", "DATE"),     # renamed for BigQuery, typed from the Postgres column
+        ("dbt_valid_from", "DATETIME"),
+        ("dbt_valid_to", "DATETIME"),    # all NULL, so BigQuery could never have inferred this
+    ]
+
+
+def test_backup_fails_and_cleans_up_when_a_column_type_is_unsupported():
+    data = frames()
+    types = default_types(data)
+    types["snapshots_totalamount"]["OrderID"] = "jsonb"
+    client = FakeClient()
+
+    with pytest.raises(bk.BackupError, match="snapshots_totalamount.OrderID.*jsonb"):
+        run(client, data, types=types, now=at(11))
+
+    assert client.tables == {}
+
+
+def test_backup_fails_when_a_column_has_no_type_information():
+    data = frames()
+    types = default_types(data)
+    del types["pipeline_runs"]["run_id"]
+    with pytest.raises(bk.BackupError, match="run_id.*no Postgres type"):
+        run(FakeClient(), data, types=types, now=at(11))
+
+
+# --- the restore creates and then checks column types --------------------------
+
+class FakeResult:
+    def __init__(self, rows=None, scalar=None):
+        self._rows, self._scalar = rows or [], scalar
+
+    def scalar(self):
+        return self._scalar
+
+    def __iter__(self):
+        return iter(self._rows)
+
+
+class FakeConn:
+    """Answers the restore's COUNT and information_schema queries; records everything else."""
+
+    def __init__(self, frames_by_table, actual_types):
+        self.frames_by_table = frames_by_table
+        self.actual_types = actual_types
+        self.last_table = None
+        self.sql = []
+
+    def execute(self, statement, params=None):
+        sql = str(statement)
+        self.sql.append(sql)
+        if "information_schema.columns" in sql:
+            return FakeResult(rows=list(self.actual_types[params["t"]].items()))
+        if "COUNT(*)" in sql:
+            return FakeResult(scalar=len(self.frames_by_table[self.last_table]))
+        return FakeResult()
+
+
+RESTORE_TABLES = {"snapshots_orders": "orders", "snapshots_totalamount": "TotalAmount", "pipeline_runs": "pipeline_runs"}
+
+
+def restore_inputs():
+    snapshot = pd.DataFrame({"OrderID": pd.array([1, 2], dtype="Int64"), "dbt_valid_to": [None, None]})
+    data = {
+        "snapshots_orders": snapshot,
+        "snapshots_totalamount": snapshot.copy(),
+        "pipeline_runs": pd.DataFrame({"run_id": ["a", "b"], "quality_score": [1.5, None]}),
+    }
+    bq_types = {
+        "snapshots_orders": {"OrderID": "INTEGER", "dbt_valid_to": "DATETIME"},
+        "snapshots_totalamount": {"OrderID": "INTEGER", "dbt_valid_to": "DATETIME"},
+        "pipeline_runs": {"run_id": "STRING", "quality_score": "FLOAT"},
+    }
+    actual = {
+        "orders": {"OrderID": "bigint", "dbt_valid_to": "timestamp without time zone"},
+        "TotalAmount": {"OrderID": "bigint", "dbt_valid_to": "timestamp without time zone"},
+        "pipeline_runs": {"run_id": "text", "quality_score": "double precision"},
+    }
+    return data, bq_types, actual
+
+
+@pytest.fixture
+def captured_to_sql(monkeypatch):
+    calls = {}
+
+    def fake_to_sql(self, name, con, schema=None, if_exists="fail", index=True, method=None, chunksize=None, dtype=None):
+        con.last_table = name
+        calls[name] = {"schema": schema, "if_exists": if_exists, "dtype": dtype}
+
+    monkeypatch.setattr(pd.DataFrame, "to_sql", fake_to_sql)
+    return calls
+
+
+def test_restore_creates_columns_with_explicit_types_so_an_all_null_column_is_not_made_text(captured_to_sql):
+    data, bq_types, actual = restore_inputs()
+    conn = FakeConn({RESTORE_TABLES[n]: df for n, df in data.items()}, actual)
+
+    counts = rs._restore_into(conn, data, "restore_x", bq_types)
+
+    dtype = captured_to_sql["orders"]["dtype"]
+    assert type(dtype["dbt_valid_to"]).__name__ == "DateTime" and dtype["dbt_valid_to"].timezone is False
+    assert type(dtype["OrderID"]).__name__ == "BigInteger"
+    assert type(captured_to_sql["pipeline_runs"]["dtype"]["quality_score"]).__name__ == "Float"
+    assert all(call["if_exists"] == "fail" and call["schema"] == "restore_x" for call in captured_to_sql.values())
+    assert counts == {"snapshots_orders": 2, "snapshots_totalamount": 2, "pipeline_runs": 2}
+    assert any("ADD PRIMARY KEY (run_id)" in sql for sql in conn.sql)
+
+
+def test_restore_fails_if_a_column_comes_back_with_the_wrong_type(captured_to_sql):
+    data, bq_types, actual = restore_inputs()
+    actual["orders"]["dbt_valid_to"] = "text"  # what pandas would have made of an all-NULL column
+    conn = FakeConn({RESTORE_TABLES[n]: df for n, df in data.items()}, actual)
+
+    with pytest.raises(RuntimeError, match=r"dbt_valid_to: text \(expected timestamp without time zone\)"):
+        rs._restore_into(conn, data, "restore_x", bq_types)
 
 
 # --- logs must not leak row values -------------------------------------------

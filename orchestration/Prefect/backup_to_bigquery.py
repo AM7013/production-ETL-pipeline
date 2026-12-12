@@ -8,13 +8,17 @@ What is backed up (see SOURCES in backup_common.py):
   - public.pipeline_runs: the record of runs that have already happened.
 Everything else (loaded tables, dbt models) is recreated by running the pipeline.
 
-How: one full copy per run in the BigQuery dataset `pipeline_backups`, one
-table per source, named <source>_<YYYYMMDD_HHMMSS> (UTC). Only load jobs and
-table deletes are used, never DML, so it works on the BigQuery sandbox (ADR 0003).
+How: one full copy per run in the BigQuery dataset `pipeline_backups` (create it
+by hand first; nothing here creates it), one table per source, named
+<source>_<YYYYMMDD_HHMMSS> (UTC). Only load jobs and table deletes are used,
+never DML, so it works on the BigQuery sandbox (ADR 0003).
 
 Safety rules:
   - The three tables are read inside ONE repeatable-read transaction, so the
     three copies describe the same moment.
+  - Column types are never guessed. BigQuery gets an explicit schema built from
+    the Postgres column types, because it cannot infer a type for a column that
+    is entirely NULL. A column type this tool does not know fails the run.
   - Every table is verified after loading: the load job's row count and the
     stored table's row count must both equal the rows read from Postgres.
     Any failure deletes the partial copy and fails the run.
@@ -27,8 +31,9 @@ Safety rules:
 
 Run from orchestration/Prefect:   python backup_to_bigquery.py
 
-Logs and the step summary contain table names and row counts only, never row
-contents, because the repository and its workflow logs are public.
+Logs and the step summary contain table and column names, types and row counts,
+and only the first line of any error, never row contents (the repository and its
+workflow logs are public).
 """
 
 import logging
@@ -36,7 +41,7 @@ import os
 import sys
 import uuid
 from datetime import datetime
-from typing import Dict, Iterable, List, Optional
+from typing import Dict, Iterable, List, Optional, Tuple
 
 import pandas as pd
 from google.cloud import bigquery
@@ -44,8 +49,10 @@ from sqlalchemy import create_engine, text
 
 import config
 from backup_common import (
+    INTEGER_PG_TYPES,
     SOURCES,
     backup_table_name,
+    bq_type_for_pg,
     complete_backup_ids,
     encode_columns,
     new_backup_id,
@@ -58,6 +65,9 @@ logger = logging.getLogger("backup")
 BACKUP_DATASET = os.getenv("BQ_BACKUP_DATASET", "pipeline_backups")
 KEEP_BACKUPS = int(os.getenv("BACKUP_KEEP", "30"))
 ALLOW_SHRINK = os.getenv("BACKUP_ALLOW_SHRINK", "").strip().lower() in ("1", "true", "yes")
+
+# backup name -> {postgres column -> postgres data_type}
+ColumnTypes = Dict[str, Dict[str, str]]
 
 
 class BackupError(RuntimeError):
@@ -73,9 +83,9 @@ def _get_engine():
 
 def _prepare_frame(df: pd.DataFrame, integer_columns: Iterable[str]) -> pd.DataFrame:
     """
-    Keeps column types faithful through BigQuery:
-      - integer columns that contain NULLs arrive from pandas as floats, which
-        would be stored as FLOAT; cast them back to nullable integers
+    Keeps values faithful through BigQuery:
+      - integer columns that contain NULLs arrive from pandas as floats; cast them
+        back to nullable integers so large values are not rounded
       - UUID objects (pipeline_runs.run_id) are not loadable as-is; use text
     """
     for col in integer_columns:
@@ -87,38 +97,58 @@ def _prepare_frame(df: pd.DataFrame, integer_columns: Iterable[str]) -> pd.DataF
     return df
 
 
-def _integer_columns(conn, schema: str, table: str) -> List[str]:
+def _column_types(conn, schema: str, table: str) -> Dict[str, str]:
     rows = conn.execute(
         text(
-            "SELECT column_name FROM information_schema.columns "
+            "SELECT column_name, data_type FROM information_schema.columns "
             "WHERE table_schema = :schema AND table_name = :table "
-            "AND data_type IN ('smallint', 'integer', 'bigint')"
+            "ORDER BY ordinal_position"
         ),
         {"schema": schema, "table": table},
     )
-    return [row[0] for row in rows]
+    return {row[0]: row[1] for row in rows}
 
 
-def _read_table(conn, schema: str, table: str) -> pd.DataFrame:
+def _read_table(conn, schema: str, table: str) -> Tuple[pd.DataFrame, Dict[str, str]]:
+    types = _column_types(conn, schema, table)
+    if not types:
+        raise BackupError(f"{schema}.{table} has no columns in information_schema (wrong name, or the table is missing).")
     df = pd.read_sql(text(f'SELECT * FROM "{schema}"."{table}"'), conn)
-    return _prepare_frame(df, _integer_columns(conn, schema, table))
+    integer_columns = [col for col, pg_type in types.items() if pg_type in INTEGER_PG_TYPES]
+    return _prepare_frame(df, integer_columns), types
 
 
-def read_sources(engine) -> Dict[str, pd.DataFrame]:
+def read_sources(engine) -> Tuple[Dict[str, pd.DataFrame], ColumnTypes]:
     """Reads every source table inside one repeatable-read transaction."""
     frames: Dict[str, pd.DataFrame] = {}
+    types: ColumnTypes = {}
     with engine.connect().execution_options(isolation_level="REPEATABLE READ") as conn:
         for schema, table, name in SOURCES:
-            frames[name] = _read_table(conn, schema, table)
-            logger.info(f"[READ] {schema}.{table}: {len(frames[name]):,} rows")
-    return frames
+            frames[name], types[name] = _read_table(conn, schema, table)
+            logger.info(f"[READ] {schema}.{table}: {len(frames[name]):,} rows, {len(types[name])} columns")
+    return frames, types
 
 
 # --- Writing to BigQuery ---------------------------------------------------
 
-def _load(client, df: pd.DataFrame, table_id: str) -> int:
+def _bq_schema(name: str, original: List[str], encoded: List[str], pg_types: Dict[str, str]):
+    """Explicit BigQuery schema, in column order, using the (already encoded) BigQuery names."""
+    fields = []
+    for original_name, bq_name in zip(original, encoded):
+        if original_name not in pg_types:
+            raise BackupError(f"{name}: column {original_name!r} has no Postgres type information.")
+        try:
+            bq_type = bq_type_for_pg(pg_types[original_name])
+        except ValueError as e:
+            raise BackupError(f"{name}.{original_name}: {e}") from None
+        fields.append(bigquery.SchemaField(bq_name, bq_type))
+    return fields
+
+
+def _load(client, df: pd.DataFrame, table_id: str, schema) -> int:
     job_config = bigquery.LoadJobConfig(
         write_disposition=bigquery.WriteDisposition.WRITE_TRUNCATE,
+        schema=schema,
     )
     job = client.load_table_from_dataframe(df, table_id, job_config=job_config)
     job.result()  # blocks until the load finishes, raises on failure
@@ -141,6 +171,7 @@ def run_backup(
     client,
     project: str,
     dataset: str,
+    types: ColumnTypes,
     keep: Optional[int] = None,
     allow_shrink: Optional[bool] = None,
     now: Optional[datetime] = None,
@@ -172,8 +203,11 @@ def run_backup(
         for name, df in frames.items():
             table_id = f"{dataset_id}.{backup_table_name(name, backup_id)}"
             created.append(table_id)  # registered first so a half-written table is cleaned up too
-            bq_df = df.set_axis(encode_columns(list(df.columns)), axis=1)  # new frame; df is untouched
-            loaded = _load(client, bq_df, table_id)
+            original = list(df.columns)
+            encoded = encode_columns(original)
+            schema = _bq_schema(name, original, encoded, types.get(name, {}))
+            bq_df = df.set_axis(encoded, axis=1)  # new frame; df is untouched
+            loaded = _load(client, bq_df, table_id, schema)
             stored = client.get_table(table_id).num_rows
             if loaded != len(df) or stored != len(df):
                 raise BackupError(
@@ -224,8 +258,8 @@ def main() -> int:
         config.validate_env()
         engine = _get_engine()
         client = bigquery.Client(project=config.BQ_PROJECT_ID)
-        frames = read_sources(engine)
-        result = run_backup(frames, client, config.BQ_PROJECT_ID, BACKUP_DATASET)
+        frames, types = read_sources(engine)
+        result = run_backup(frames, client, config.BQ_PROJECT_ID, BACKUP_DATASET, types)
     except Exception as e:
         logger.error(f"[BACKUP FAILED] {short_error(e)}")
         return 1
