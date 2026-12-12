@@ -1,0 +1,98 @@
+# Recovery runbook
+
+What to do when data in the production Postgres (Neon) database is lost or
+damaged. Design and reasoning: [ADR 0008](ADR/0008-bigquery-backups-and-restore.md).
+
+## What is backed up, and what is not
+
+Backed up daily to BigQuery (dataset `pipeline_backups`), because the pipeline
+cannot recreate them by running again:
+
+| Postgres table | Why it cannot be rebuilt |
+|---|---|
+| `snapshots.orders` | dbt snapshot: status-change history exists only because dbt captured it at the time |
+| `snapshots."TotalAmount"` | same (mixed-case name, so it must be quoted in SQL) |
+| `public.pipeline_runs` | the record of runs that already happened |
+
+Not backed up, because re-running the pipeline recreates them: the loaded
+`orders` table and the dbt models. Also not covered: your `.env` file and the
+Google service-account key (keep copies in a password manager) and your
+Prefect Cloud configuration.
+
+## Step 1: is it recent? Try Neon first
+
+Neon's *Restore from history* (Backup & Restore page, production branch) can
+rewind the branch to a point in time, but on the current plan the window is
+**6 hours**. It rewinds the whole branch, including data that was fine, so
+check what it will change before confirming. Past 6 hours, or if you only need
+the three tables above, use the BigQuery backups.
+
+## Step 2: restore from BigQuery into a new schema
+
+Run from `orchestration/Prefect`. You need Google credentials
+(`GOOGLE_APPLICATION_CREDENTIALS`) and `DB_*` set for the database you are
+restoring **into** (a role that can create schemas, not a read-only one).
+
+```bash
+python restore_from_bigquery.py --list                      # complete backups, newest first, with row counts
+python restore_from_bigquery.py                             # restores the newest into schema restore_<backup_id>
+python restore_from_bigquery.py --backup-id 20261211_031700 # or a specific one
+```
+
+The restore never touches `public` or `snapshots`. It creates a new
+`restore_<backup_id>` schema holding `orders`, `"TotalAmount"` and `pipeline_runs`,
+checks row counts and columns against the backup, and either commits or leaves
+nothing behind. Pick the newest backup from **before** the damage happened.
+
+## Step 3: move the tables into place
+
+Check the restored data first (`SELECT COUNT(*)`, look at a few rows), then run
+this in the Neon SQL editor, replacing the schema name. Keep the damaged copy
+under a new name instead of dropping it, until you are sure.
+
+```sql
+BEGIN;
+
+-- Only for tables that still exist but are wrong. Skip a line if its table is gone.
+ALTER TABLE snapshots.orders        RENAME TO orders_damaged;
+ALTER TABLE snapshots."TotalAmount" RENAME TO totalamount_damaged;
+ALTER TABLE public.pipeline_runs    RENAME TO pipeline_runs_damaged;
+
+CREATE SCHEMA IF NOT EXISTS snapshots;
+ALTER TABLE restore_20261211_031700.orders         SET SCHEMA snapshots;
+ALTER TABLE restore_20261211_031700."TotalAmount"  SET SCHEMA snapshots;
+ALTER TABLE restore_20261211_031700.pipeline_runs  SET SCHEMA public;
+
+COMMIT;
+```
+
+Afterwards:
+
+1. Run the pipeline once (or `dbt snapshot`) and confirm it completes. The
+   restored tables are rebuilt from the backed-up data, not from the original
+   DDL, so column types come from the data. dbt only needs the columns, but
+   this run is what confirms it.
+2. Check `public.pipeline_runs` has its primary key (`\d public.pipeline_runs`).
+   The restore adds it back, because the tracking insert depends on it.
+3. Drop the leftovers once you are satisfied: the `*_damaged` tables and the
+   now-empty `restore_...` schema.
+
+## Limits to remember
+
+- **Sandbox expiry:** BigQuery sandbox deletes tables 60 days after creation.
+  Each daily backup is a full copy, so recent ones always exist **as long as
+  the backup job keeps running**. If it stops for 60 days, every backup is gone.
+- **Scheduled workflows pause:** on a public repository, GitHub disables
+  scheduled workflows after 60 days with no repository activity. Check the
+  Actions tab after any long absence and re-enable it if needed.
+- **A failed backup is the alert:** a failing run (including the guard that
+  fires when row counts drop) appears as a failed workflow run and emails
+  whoever last edited the workflow's cron line. Do not ignore it.
+- **Retention:** the newest 30 complete backups are kept (`BACKUP_KEEP`).
+
+## Proving it still works
+
+Run the **Backup restore test** workflow (Actions tab, manual) after the first
+backup and after changing any backup script. It restores the newest backup into
+a throwaway schema in staging, verifies it, and rolls back. A backup that has
+never been restored is unproven.

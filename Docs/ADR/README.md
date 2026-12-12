@@ -14,3 +14,4 @@ changes later, a new ADR supersedes the old one rather than editing it.
 | 0005 | [Scope boundaries: what this pipeline deliberately does not include](0005-scope-boundaries.md) | Accepted |
 | 0006 | [Staging environment: manual-only, schema-only branch](0006-staging-manual-schema-only.md) | Accepted |
 | 0007 | [No real data in the public repository](0007-no-real-data-in-repo.md) | Accepted |
+| 0008 | [Backups and restore: daily full copies in BigQuery](0008-bigquery-backups-and-restore.md) | Accepted |

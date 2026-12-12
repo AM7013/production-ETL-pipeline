@@ -1,0 +1,13 @@
+# Dependencies for the backup / restore scripts only. The backup workflow installs
+# this instead of the full requirements.txt (no Spark, Prefect or dbt needed).
+#
+# Ranges, not exact pins: these were written without access to the package index,
+# so the first workflow run is what proves they resolve. Once a run is green,
+# `pip freeze` it and pin exact versions, as was done for Prefect.
+sqlalchemy>=2.0,<2.1
+psycopg2-binary>=2.9,<3
+pandas>=2.2,<3
+pyarrow>=16
+db-dtypes>=1.2,<2
+google-cloud-bigquery>=3.25,<4
+python-dotenv>=1.0,<2
