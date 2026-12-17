@@ -186,4 +186,5 @@ def tables_to_prune(table_ids: Iterable[str], keep: int) -> List[str]:
         if parsed and parsed[1] not in keep_ids and parsed[1] < newest:
             doomed.append(table_id)
     return sorted(doomed)
-    
+
+
