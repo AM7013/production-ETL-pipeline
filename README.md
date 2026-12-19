@@ -186,13 +186,6 @@ Most data pipelines:
 - Data Quality: Custom scoring engine + quarantine logic
 - Monitoring: Logging + Prefect Cloud
 
-## What I Learned
-
-- Data quality must be enforced before loading, not after — bad data can poison downstream analytics
-- Modern orchestration tools like Prefect offer significantly better developer experience than traditional tools for mid-size pipelines
-- Proper CI/CD with manual approval gates and deployment tagging dramatically increases confidence in production deployments
-- Cloud warehousing best practices (partitioning + clustering) have a massive impact on both cost and query performance
-
 
 ## CI/CD Pipeline
 
@@ -395,6 +388,13 @@ production-ETL-pipeline/
 └── run_cd.py
 ```
 
+
+## What I Learned
+
+- Data quality must be enforced before loading, not after — bad data can poison downstream analytics
+- Modern orchestration tools like Prefect offer significantly better developer experience than traditional tools for mid-size pipelines
+- Proper CI/CD with manual approval gates and deployment tagging dramatically increases confidence in production deployments
+- Cloud warehousing best practices (partitioning + clustering) have a massive impact on both cost and query performance
 
 ## License
 
