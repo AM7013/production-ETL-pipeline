@@ -251,8 +251,42 @@ CSV_FILENAME=cleaned_data_test.csv
 - [CI/CD Workflows](https://github.com/AM7013/production-ETL-pipeline/blob/master/.github/workflows)
 - [Sample Data](https://github.com/AM7013/production-ETL-pipeline/blob/master/samples)
 
----
 
+## Backup and Recovery
+
+The pipeline can rebuild most of its data by re-running, but three tables only exist in Postgres and cannot be recreated:
+
+- `snapshots.orders`
+- `snapshots."TotalAmount"`
+- `public.pipeline_runs` (the run audit trail)
+
+These are backed up every day to BigQuery, and the restore path has been tested end to end.
+
+**Backup** (`backup_to_bigquery.py`, run by the `Backup to BigQuery` workflow):
+- Runs on a daily schedule (03:17 UTC, GitHub may start it a few hours late) and can also be started manually
+- Reads all three tables in one transaction, so the copies match each other
+- Loads them to BigQuery with explicit column types, then checks the row counts against what was read
+- Keeps the newest 30 backups and prunes older ones
+- Shrink guard: if the new row counts are lower than the previous backup, the new copy is deleted and the run fails, so a damaged database cannot silently replace a good backup. Deleting data on purpose needs the `allow_shrink` checkbox when starting the run manually
+- A failed run is the alert: GitHub sends a failure email
+
+**Restore** (`restore_from_bigquery.py`):
+- Never writes into the live tables. It loads a backup into a separate `restore_<backup_id>` schema, checks row counts, column names and data types, and only then are the tables moved into place by hand with the SQL in the runbook
+- `--list` shows the available backups with their row counts
+- `--verify-only` does the whole restore and rolls it back, which is what the `Backup restore test` workflow runs against staging
+
+**What was proven:**
+- The scheduled backup runs on its own and passes its checks
+- A full restore drill on a temporary Neon branch: damaged tables were restored from a backup, then row counts and checksums matched production
+
+**Limits:**
+- BigQuery sandbox tables expire after 60 days, so the daily job has to keep running
+- GitHub pauses scheduled workflows on a public repo after 60 days without repository activity
+- The `.env` file and the Google service-account key are not backed up by the pipeline, keep copies in a password manager
+
+Full steps for a real emergency are in [Docs/RECOVERY.md](Docs/RECOVERY.md), the reasoning is in [ADR 0008](Docs/ADR/0008-bigquery-backups-and-restore.md).
+
+---
 ## Troubleshooting
 
 | Issue | Solution |
