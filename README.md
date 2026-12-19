@@ -277,7 +277,7 @@ These are backed up every day to BigQuery, and the restore path has been tested 
 - GitHub pauses scheduled workflows on a public repo after 60 days without repository activity
 - The `.env` file and the Google service-account key are not backed up by the pipeline, keep copies in a password manager
 
-Full steps for a real emergency are in [Docs/RECOVERY.md](Docs/RECOVERY.md), the reasoning is in [ADR 0008](Docs/ADR/0008-bigquery-backups-and-restore.md).
+Full steps for a real emergency are in [Docs/ADR/RECOVERY.md](Docs/ADR/RECOVERY.md), the reasoning is in [ADR 0008](Docs/ADR/0008-bigquery-backups-and-restore.md).
 
 ---
 ## Troubleshooting
